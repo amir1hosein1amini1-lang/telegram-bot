@@ -1,0 +1,1395 @@
+
+@echo off
+echo ========================================
+echo ?? ???? ???? VPN - ???? ?????
+echo ========================================
+echo.
+
+cd /d "C:\Users\AradRayane\Desktop\xshjs"
+
+echo ?? ????? ??? ???????????...
+pip install pyTelegramBotAPI --quiet
+
+echo.
+echo ? ??????????? ??? ????
+echo.
+echo ?? ?? ??? ????? ????...
+echo ========================================
+echo.
+
+python bot.py
+
+echo.
+echo ========================================
+echo ?? ???? ????? ??
+echo ========================================
+pause
+
+
+import telebot
+from telebot import types
+import sqlite3
+from datetime import datetime, timedelta
+import time
+
+# تنظیمات
+TOKEN = "8539648134:AAHjaBG--f8WSg4JPUZNzxYmVX3ckPPAlHA"
+ADMIN_IDS = [5688625820]
+BOT_USERNAME = "Netcorexbot"  # یوزرنیم بات شما
+CHANNEL_USERNAME = "net_Cores"  # یوزرنیم کانال اجباری
+REFERRAL_BONUS = 10000  # جایزه هر دعوت (10 هزار تومان)
+
+bot = telebot.TeleBot(TOKEN)
+
+# اتصال به دیتابیس
+conn = sqlite3.connect('vpn_shop.db', check_same_thread=False)
+cursor = conn.cursor()
+
+# ==================== ایجاد جداول ====================
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    balance INTEGER DEFAULT 0,
+    register_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    referrer_id INTEGER DEFAULT 0,
+    referral_code TEXT UNIQUE,
+    total_referrals INTEGER DEFAULT 0,
+    earned_from_referrals INTEGER DEFAULT 0,
+    joined_channel INTEGER DEFAULT 0
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS orders (
+    order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    plan_name TEXT,
+    duration TEXT,
+    price INTEGER,
+    status TEXT DEFAULT 'completed',
+    order_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    config_sent INTEGER DEFAULT 0
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS products (
+    product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    description TEXT,
+    price INTEGER,
+    is_active INTEGER DEFAULT 1
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS referrals (
+    referral_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    referrer_id INTEGER,
+    referred_id INTEGER,
+    bonus_paid INTEGER DEFAULT 0,
+    referral_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(referred_id)
+)
+''')
+
+# ==================== محصولات ====================
+products = [
+    ("📦 اشتراک 1 ماهه", "✅ حجم: 50 گیگ\n✅ کاربر: 1 دستگاه\n✅ سرعت: نامحدود\n✅ پشتیبانی 24 ساعته", 29000),
+    ("📦 اشتراک 1 ماهه", "✅ حجم: 64 گیگ\n✅ کاربر: 2 دستگاه\n✅ سرعت: نامحدود\n✅ پشتیبانی 24 ساعته", 39000),
+    ("📦 اشتراک 1 ماهه", "✅ حجم: 10 گیگ\n✅ کاربر: نامحدود\n✅ سرعت: نامحدود\n✅ پشتیبانی VIP", 49000),
+    ("📦 اشتراک 1 ماهه", "✅ حجم: 20 گیگ\n✅ کاربر: نامحدود\n✅ سرعت: نامحدود\n✅ پشتیبانی VIP", 59000),
+]
+
+# حذف محصولات قدیمی و اضافه کردن جدید
+cursor.execute("DELETE FROM products")
+for i, (name, description, price) in enumerate(products, 1):
+    cursor.execute('''
+    INSERT INTO products (product_id, name, description, price, is_active) 
+    VALUES (?, ?, ?, ?, ?)
+    ''', (i, name, description, price, 1))
+
+conn.commit()
+
+# ==================== توابع کمکی ====================
+def format_price(price):
+    return f"{price:,}"
+
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+def generate_referral_code(user_id):
+    import hashlib
+    return hashlib.md5(f"ref_{user_id}_{int(time.time())}".encode()).hexdigest()[:8]
+
+def get_user_balance(user_id):
+    cursor.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+    result = cursor.fetchone()
+    return result[0] if result else 0
+
+def get_referral_code(user_id):
+    cursor.execute("SELECT referral_code FROM users WHERE user_id = ?", (user_id,))
+    result = cursor.fetchone()
+    return result[0] if result else None
+
+def get_total_referrals(user_id):
+    cursor.execute("SELECT total_referrals FROM users WHERE user_id = ?", (user_id,))
+    result = cursor.fetchone()
+    return result[0] if result else 0
+
+def get_earned_from_referrals(user_id):
+    cursor.execute("SELECT earned_from_referrals FROM users WHERE user_id = ?", (user_id,))
+    result = cursor.fetchone()
+    return result[0] if result else 0
+
+def check_channel_membership_safe(user_id):
+    """بررسی عضویت در کانال به صورت ایمن"""
+    try:
+        chat_member = bot.get_chat_member(f"@{CHANNEL_USERNAME}", user_id)
+        return chat_member.status in ['member', 'administrator', 'creator']
+    except Exception as e:
+        print(f"خطا در بررسی عضویت کانال: {e}")
+        return False
+
+# ==================== بخش کاربران ====================
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    user_id = message.from_user.id
+    username = message.from_user.username or "ندارد"
+    first_name = message.from_user.first_name or "کاربر"
+    
+    # بررسی عضویت در کانال
+    if not check_channel_membership_safe(user_id):
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🔗 عضویت در کانال", url=f"https://t.me/{CHANNEL_USERNAME}"))
+        markup.add(types.InlineKeyboardButton("✅ بررسی عضویت", callback_data=f"check_member_{user_id}"))
+        
+        bot.send_message(message.chat.id, f"""
+⚠️ **عضویت اجباری**
+
+برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید:
+
+📢 **کانال:** @{CHANNEL_USERNAME}
+
+پس از عضویت، روی دکمه «✅ بررسی عضویت» کلیک کنید.
+        """, reply_markup=markup)
+        return
+    
+    # پردازش لینک دعوت
+    referrer_code = None
+    if len(message.text.split()) > 1:
+        referrer_code = message.text.split()[1]
+    
+    # بررسی وجود کاربر
+    cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+    existing_user = cursor.fetchone()
+    
+    if not existing_user:
+        # ثبت کاربر جدید
+        referral_code = generate_referral_code(user_id)
+        referrer_id = 0
+        
+        # پردازش کد دعوت
+        if referrer_code:
+            cursor.execute("SELECT user_id FROM users WHERE referral_code = ?", (referrer_code,))
+            referrer = cursor.fetchone()
+            if referrer and referrer[0] != user_id:
+                referrer_id = referrer[0]
+        
+        # ثبت کاربر
+        cursor.execute('''
+        INSERT INTO users (user_id, username, first_name, referral_code, referrer_id, joined_channel) 
+        VALUES (?, ?, ?, ?, ?, 1)
+        ''', (user_id, username, first_name, referral_code, referrer_id))
+        
+        # ثبت دعوت و اعطای جایزه
+        if referrer_id > 0:
+            try:
+                cursor.execute('''
+                INSERT INTO referrals (referrer_id, referred_id) 
+                VALUES (?, ?)
+                ''', (referrer_id, user_id))
+                
+                # افزایش تعداد دعوت‌های معرف
+                cursor.execute('''
+                UPDATE users SET total_referrals = total_referrals + 1 
+                WHERE user_id = ?
+                ''', (referrer_id,))
+                
+                # اعطای جایزه
+                cursor.execute('''
+                UPDATE users SET balance = balance + ?, earned_from_referrals = earned_from_referrals + ? 
+                WHERE user_id = ?
+                ''', (REFERRAL_BONUS, REFERRAL_BONUS, referrer_id))
+                
+                cursor.execute('''
+                UPDATE referrals SET bonus_paid = 1 
+                WHERE referrer_id = ? AND referred_id = ?
+                ''', (referrer_id, user_id))
+                
+                # اطلاع به معرف
+                try:
+                    bot.send_message(referrer_id, f"""
+🎉 **جایزه دعوت!**
+
+✅ کاربر جدید با موفقیت دعوت کردید
+👤 کاربر: {first_name}
+💰 جایزه: {format_price(REFERRAL_BONUS)} تومان
+💳 موجودی جدید شما: {format_price(get_user_balance(referrer_id) + REFERRAL_BONUS)} تومان
+                    """)
+                except:
+                    pass
+                    
+            except sqlite3.IntegrityError:
+                pass
+        
+        conn.commit()
+        welcome_text = f"""
+👋 سلام {first_name}!
+
+🤖 به **NetCore VPN** خوش آمدید!
+
+💰 **سیستم دعوت:**
+با دعوت هر دوست، **{format_price(REFERRAL_BONUS)} تومان** جایزه بگیرید!
+
+🔗 **لینک دعوت شما:**
+https://t.me/{BOT_USERNAME}?start={referral_code}
+
+📌 با دعوت هر نفر، هم شما جایزه می‌گیرید هم دوستتان!
+        """
+    else:
+        # کاربر قدیمی
+        welcome_text = f"""
+👋 سلام {first_name}!
+
+🤖 به **NetCore VPN** خوش آمدید!
+
+💰 **موجودی شما:** {format_price(get_user_balance(user_id))} تومان
+👥 **تعداد دعوت:** {get_total_referrals(user_id)} نفر
+🎁 **درآمد از دعوت:** {format_price(get_earned_from_referrals(user_id))} تومان
+        """
+    
+    # کیبورد اصلی
+    markup = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
+    
+    btn1 = types.KeyboardButton("🛒 خرید اشتراک")
+    btn2 = types.KeyboardButton("👤 پروفایل من")
+    btn3 = types.KeyboardButton("💰 افزایش موجودی")
+    btn4 = types.KeyboardButton("📦 سفارشات من")
+    btn5 = types.KeyboardButton("👥 سیستم دعوت")
+    btn6 = types.KeyboardButton("📞 پشتیبانی")
+    
+    markup.add(btn1, btn2, btn3, btn4, btn5, btn6)
+    
+    bot.send_message(message.chat.id, welcome_text, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("check_member_"))
+def check_membership_callback(call):
+    try:
+        user_id = int(call.data.split("_")[2])
+        
+        if call.from_user.id != user_id:
+            bot.answer_callback_query(call.id, "❌ این دکمه برای شما نیست!")
+            return
+        
+        if check_channel_membership_safe(user_id):
+            # آپدیت وضعیت عضویت
+            cursor.execute('''
+            UPDATE users SET joined_channel = 1 WHERE user_id = ?
+            ''', (user_id,))
+            conn.commit()
+            
+            bot.answer_callback_query(call.id, "✅ شما عضو کانال هستید!")
+            
+            # ارسال پیام خوش‌آمدگویی
+            msg = bot.send_message(call.message.chat.id, "✅ عضویت شما تأیید شد! لطفاً مجدداً /start را ارسال کنید.")
+            
+        else:
+            markup = types.InlineKeyboardMarkup()
+            markup.add(types.InlineKeyboardButton("🔗 عضویت در کانال", url=f"https://t.me/{CHANNEL_USERNAME}"))
+            markup.add(types.InlineKeyboardButton("✅ بررسی مجدد", callback_data=f"check_member_{user_id}"))
+            
+            bot.edit_message_text(f"""
+❌ **شما هنوز عضو کانال نیستید!**
+
+لطفاً ابتدا در کانال عضو شوید:
+📢 @{CHANNEL_USERNAME}
+
+سپس روی «✅ بررسی مجدد» کلیک کنید.
+            """, call.message.chat.id, call.message.message_id, reply_markup=markup)
+            bot.answer_callback_query(call.id, "❌ شما عضو کانال نیستید!")
+            
+    except Exception as e:
+        print(f"خطا در بررسی عضویت: {e}")
+        bot.answer_callback_query(call.id, "⚠️ خطا در بررسی عضویت")
+
+@bot.message_handler(func=lambda message: message.text == "🛒 خرید اشتراک")
+def show_plans(message):
+    user_id = message.from_user.id
+    
+    # بررسی عضویت در کانال
+    if not check_channel_membership_safe(user_id):
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🔗 عضویت در کانال", url=f"https://t.me/{CHANNEL_USERNAME}"))
+        markup.add(types.InlineKeyboardButton("✅ بررسی عضویت", callback_data=f"check_member_{user_id}"))
+        
+        bot.send_message(message.chat.id, f"""
+⚠️ **عضویت اجباری**
+
+برای خرید اشتراک، ابتدا باید در کانال ما عضو شوید:
+📢 @{CHANNEL_USERNAME}
+        """, reply_markup=markup)
+        return
+    
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    
+    cursor.execute("SELECT * FROM products WHERE is_active = 1")
+    products = cursor.fetchall()
+    
+    for product in products:
+        product_id, name, description, price, is_active = product
+        btn_text = f"{name} - {format_price(price)} تومان"
+        markup.add(types.InlineKeyboardButton(btn_text, callback_data=f"buy_{product_id}"))
+    
+    bot.send_message(message.chat.id, "🎯 **لطفاً پلن مورد نظر را انتخاب کنید:**", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("buy_"))
+def handle_buy(call):
+    user_id = call.from_user.id
+    
+    # بررسی عضویت در کانال
+    if not check_channel_membership_safe(user_id):
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🔗 عضویت در کانال", url=f"https://t.me/{CHANNEL_USERNAME}"))
+        
+        bot.send_message(call.message.chat.id, f"""
+❌ **شما عضو کانال نیستید!**
+
+برای خرید اشتراک باید در کانال عضو باشید:
+📢 @{CHANNEL_USERNAME}
+        """, reply_markup=markup)
+        bot.answer_callback_query(call.id, "❌ عضو کانال نیستید!")
+        return
+    
+    try:
+        product_id = int(call.data.split("_")[1])
+        
+        cursor.execute("SELECT * FROM products WHERE product_id = ?", (product_id,))
+        product = cursor.fetchone()
+        
+        if not product:
+            bot.answer_callback_query(call.id, "❌ محصول یافت نشد!")
+            return
+        
+        product_id, name, description, price, is_active = product
+        
+        # بررسی موجودی
+        balance = get_user_balance(user_id)
+        
+        if balance >= price:
+            # کسر موجودی و ثبت سفارش
+            new_balance = balance - price
+            cursor.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, user_id))
+            
+            cursor.execute('''
+            INSERT INTO orders (user_id, plan_name, price) 
+            VALUES (?, ?, ?)
+            ''', (user_id, name, price))
+            
+            order_id = cursor.lastrowid
+            
+            # تولید کانفیگ
+            import random
+            import string
+            
+            chars = string.ascii_letters + string.digits
+            password = ''.join(random.choice(chars) for _ in range(12))
+            
+            servers = [
+                "185.234.215.12",
+                "45.85.228.122",
+                "93.119.27.146",
+                "194.36.189.211"
+            ]
+            
+            server = random.choice(servers)
+            config_text = f"""vless://{user_id}@{server}:443?path=/v2ray&security=tls&sni=server.com&type=ws#{order_id}"""
+            
+            success_msg = f"""
+🎉 **خرید موفق!**
+
+📦 شماره سفارش: #{order_id}
+📌 پلن: {name}
+📝 مشخصات:
+{description}
+💰 مبلغ: {format_price(price)} تومان
+💳 موجودی جدید: {format_price(new_balance)} تومان
+
+🔑 **کانفیگ شما:**
+
+⚠️ این کانفیگ را با کسی به اشتراک نگذارید.
+
+👤 **پشتیبانی:** @Wofid
+            """
+            
+            bot.send_message(call.message.chat.id, success_msg)
+            bot.answer_callback_query(call.id, "✅ خرید موفق!")
+            conn.commit()
+            
+        else:
+            error_msg = f"""
+❌ **موجودی ناکافی!**
+
+💰 مبلغ پلن: {format_price(price)} تومان
+💵 موجودی شما: {format_price(balance)} تومان
+🔻 کمبود: {format_price(price - balance)} تومان
+
+لطفاً ابتدا موجودی خود را افزایش دهید.
+            """
+            bot.send_message(call.message.chat.id, error_msg)
+            bot.answer_callback_query(call.id, "❌ موجودی کافی نیست!")
+            
+    except Exception as e:
+        print(f"خطا در خرید: {e}")
+        bot.answer_callback_query(call.id, "⚠️ خطا در پردازش!")
+
+@bot.message_handler(func=lambda message: message.text == "👤 پروفایل من")
+def show_profile(message):
+    user_id = message.from_user.id
+    
+    cursor.execute('''
+    SELECT balance, total_referrals, earned_from_referrals, referral_code 
+    FROM users WHERE user_id = ?
+    ''', (user_id,))
+    
+    user_data = cursor.fetchone()
+    
+    if not user_data:
+        bot.reply_to(message, "❌ اطلاعات شما یافت نشد!")
+        return
+    
+    balance, total_refs, earned_refs, ref_code = user_data
+    
+    cursor.execute('SELECT COUNT(*) FROM orders WHERE user_id = ?', (user_id,))
+    orders_count = cursor.fetchone()[0]
+    
+    profile_text = f"""
+👤 **پروفایل کاربری**
+
+🆔 آیدی: `{user_id}`
+👤 نام: {message.from_user.first_name}
+📛 یوزرنیم: @{message.from_user.username if message.from_user.username else 'ندارد'}
+
+💰 موجودی: {format_price(balance)} تومان
+📦 سفارشات: {orders_count} عدد
+
+👥 **سیستم دعوت:**
+• تعداد دعوت: {total_refs} نفر
+• درآمد از دعوت: {format_price(earned_refs)} تومان
+• جایزه هر دعوت: {format_price(REFERRAL_BONUS)} تومان
+
+🔗 **لینک دعوت شما:**
+https://t.me/{BOT_USERNAME}?start={ref_code}
+
+👤 **پشتیبانی:** @Wofid
+    """
+    
+    bot.reply_to(message, profile_text)
+
+@bot.message_handler(func=lambda message: message.text == "📦 سفارشات من")
+def show_orders(message):
+    user_id = message.from_user.id
+    
+    cursor.execute('''
+    SELECT order_id, plan_name, price, order_date 
+    FROM orders 
+    WHERE user_id = ? 
+    ORDER BY order_date DESC 
+    LIMIT 10
+    ''', (user_id,))
+    
+    orders = cursor.fetchall()
+    
+    if not orders:
+        bot.reply_to(message, "📭 شما هنوز سفارشی ثبت نکرده‌اید.")
+        return
+    
+    orders_text = "📦 **سفارشات شما:**\n\n"
+    
+    for order in orders:
+        order_id, plan_name, price, order_date = order
+        orders_text += f"""✅ سفارش #{order_id}
+📌 پلن: {plan_name}
+💰 مبلغ: {format_price(price)} تومان
+📅 تاریخ: {order_date[:10]}
+━━━━━━━━━━━━━━
+"""
+    
+    bot.reply_to(message, orders_text)
+
+@bot.message_handler(func=lambda message: message.text == "💰 افزایش موجودی")
+def add_balance_menu(message):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    
+    amounts = [
+        ("۵۰ هزار تومان", "charge_50000"),
+        ("۱۰۰ هزار تومان", "charge_100000"),
+        ("۲۰۰ هزار تومان", "charge_200000"),
+        ("۵۰۰ هزار تومان", "charge_500000"),
+    ]
+    
+    for text, callback in amounts:
+        markup.add(types.InlineKeyboardButton(text, callback_data=callback))
+    
+    markup.add(types.InlineKeyboardButton("سایر مبلغ", callback_data="charge_custom"))
+    
+    bot.send_message(message.chat.id, """
+💳 **افزایش موجودی**
+
+لطفاً مبلغ مورد نظر را انتخاب کنید:
+
+⚠️ پس از واریز، رسید پرداخت را برای @Wofid ارسال کنید.
+
+💳 **شماره کارت:**
+`6037-9912-3456-7890`
+🏦 **بانک ملت**
+👤 **به نام:** صاحب حساب
+    """, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("charge_"))
+def handle_charge(call):
+    if call.data == "charge_custom":
+        bot.send_message(call.message.chat.id, "💰 لطفاً مبلغ مورد نظر را به تومان وارد کنید:")
+        bot.register_next_step_handler(call.message, process_custom_charge)
+        bot.answer_callback_query(call.id)
+        return
+    
+    amount = int(call.data.split("_")[1])
+    
+    payment_text = f"""
+💰 **افزایش موجودی: {format_price(amount)} تومان**
+
+💳 **شماره کارت:**
+`6037-9912-3456-7890`
+
+🏦 **بانک ملت**
+📌 **به نام:** صاحب حساب
+
+📋 **توجه مهم:**
+1. مبلغ {format_price(amount)} تومان را واریز کنید
+2. عکس رسید را برای @Wofid ارسال کنید
+3. در توضیح انتقال **آیدی {call.from_user.id}** را حتماً بنویسید
+4. پس از تأیید، موجودی شما افزایش می‌یابد
+
+⏱️ **زمان تأیید:** حداکثر ۱۵ دقیقه
+
+👤 **پشتیبانی:** @Wofid
+    """
+    
+    bot.send_message(call.message.chat.id, payment_text)
+    bot.answer_callback_query(call.id, "💳 اطلاعات پرداخت")
+
+def process_custom_charge(message):
+    try:
+        amount = int(message.text)
+        if amount < 10000:
+            bot.reply_to(message, "❌ مبلغ نباید کمتر از ۱۰,۰۰۰ تومان باشد.")
+            return
+        
+        payment_text = f"""
+💰 **افزایش موجودی: {format_price(amount)} تومان**
+
+💳 **شماره کارت:**
+`6037-9912-3456-7890`
+
+🏦 **بانک ملت**
+📌 **به نام:** صاحب حساب
+
+📋 **دستورالعمل واریز:**
+• مبلغ: {format_price(amount)} تومان
+• در توضیح: آیدی {message.from_user.id}
+• عکس رسید را برای @Wofid ارسال کنید
+
+👤 **پشتیبانی:** @Wofid
+        """
+        
+        bot.reply_to(message, payment_text)
+        
+    except ValueError:
+        bot.reply_to(message, "❌ لطفاً فقط عدد وارد کنید!")
+
+@bot.message_handler(func=lambda message: message.text == "👥 سیستم دعوت")
+def referral_system(message):
+    user_id = message.from_user.id
+    
+    cursor.execute('''
+    SELECT referral_code, total_referrals, earned_from_referrals 
+    FROM users WHERE user_id = ?
+    ''', (user_id,))
+    
+    user_data = cursor.fetchone()
+    
+    if not user_data:
+        bot.reply_to(message, "❌ اطلاعات شما یافت نشد!")
+        return
+    
+    ref_code, total_refs, earned_refs = user_data
+    
+    # لیست دعوت‌ها
+    cursor.execute('''
+    SELECT u.first_name, r.referral_date 
+    FROM referrals r
+    JOIN users u ON r.referred_id = u.user_id
+    WHERE r.referrer_id = ?
+    ORDER BY r.referral_date DESC
+    LIMIT 10
+    ''', (user_id,))
+    
+    referrals = cursor.fetchall()
+    
+    referral_text = f"""
+👥 **سیستم دعوت و زیرمجموعه**
+
+💰 **جایزه هر دعوت:** {format_price(REFERRAL_BONUS)} تومان
+📊 **آمار شما:**
+• تعداد دعوت: {total_refs} نفر
+• درآمد از دعوت: {format_price(earned_refs)} تومان
+• مجموع جایزه قابل دریافت: {format_price(total_refs * REFERRAL_BONUS)} تومان
+
+🔗 **لینک دعوت شما:**
+https://t.me/{BOT_USERNAME}?start={ref_code}
+
+📱 **برای دعوت:**
+1. لینک بالا را برای دوستانتان ارسال کنید
+2. آنها با کلیک روی لینک در بات عضو می‌شوند
+3. شما **فوراً** {format_price(REFERRAL_BONUS)} تومان جایزه می‌گیرید!
+
+👤 **پشتیبانی:** @Wofid
+
+📋 **آخرین دعوت‌ها:**
+    """
+    
+    if referrals:
+        for i, (name, date) in enumerate(referrals, 1):
+            referral_text += f"\n{i}. {name} - {date[:10]}"
+    else:
+        referral_text += "\n📭 هنوز کسی را دعوت نکرده‌اید."
+    
+    bot.reply_to(message, referral_text)
+
+@bot.message_handler(func=lambda message: message.text == "📞 پشتیبانی")
+def support(message):
+    support_text = """
+📞 **پشتیبانی**
+
+👤 **ادمین:** @Wofid
+📱 **ربات:** @Netcorexbot
+📢 **کانال:** @net_Cores
+
+🕐 **پاسخگویی:** ۲۴ ساعته
+
+💬 برای ارتباط با پشتیبانی پیام دهید.
+    """
+    bot.reply_to(message, support_text)
+
+# ==================== بخش ادمین ====================
+@bot.message_handler(commands=['admin'])
+def admin_panel(message):
+    user_id = message.from_user.id
+    
+    if not is_admin(user_id):
+        bot.reply_to(message, "⛔ دسترسی محدود!")
+        return
+    
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    
+    btn1 = types.InlineKeyboardButton("📊 آمار کامل", callback_data="admin_stats")
+    btn2 = types.InlineKeyboardButton("👥 کاربران", callback_data="admin_users")
+    btn3 = types.InlineKeyboardButton("💰 افزایش موجودی", callback_data="admin_add_balance")
+    btn4 = types.InlineKeyboardButton("📦 سفارشات", callback_data="admin_orders")
+    btn5 = types.InlineKeyboardButton("🛍️ محصولات", callback_data="admin_products")
+    btn6 = types.InlineKeyboardButton("📢 ارسال همگانی", callback_data="admin_broadcast")
+    
+    markup.add(btn1, btn2, btn3, btn4, btn5, btn6)
+    
+    admin_text = f"""
+🔧 **پنل مدیریت NetCore VPN**
+
+👑 مدیر: {message.from_user.first_name}
+🆔 آیدی: `{user_id}`
+📅 تاریخ: {datetime.now().strftime('%Y-%m-%d %H:%M')}
+📢 کانال: @{CHANNEL_USERNAME}
+👤 پشتیبانی: @Wofid
+    """
+    
+    bot.send_message(message.chat.id, admin_text, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("admin_"))
+def handle_admin_callback(call):
+    user_id = call.from_user.id
+    
+    if not is_admin(user_id):
+        bot.answer_callback_query(call.id, "⛔ دسترسی محدود!")
+        return
+    
+    # آمار کامل
+    if call.data == "admin_stats":
+        cursor.execute("SELECT COUNT(*) FROM users")
+        total_users = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT SUM(balance) FROM users")
+        total_balance = cursor.fetchone()[0] or 0
+        
+        cursor.execute("SELECT COUNT(*) FROM orders")
+        total_orders = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT SUM(price) FROM orders")
+        total_income = cursor.fetchone()[0] or 0
+        
+        cursor.execute("SELECT COUNT(*) FROM referrals")
+        total_referrals = cursor.fetchone()[0]
+        
+        stats_text = f"""
+📊 **آمار کامل سیستم**
+
+👥 کاربران: {total_users} نفر
+💰 مجموع موجودی: {format_price(total_balance)} تومان
+📦 سفارشات: {total_orders} عدد
+💵 درآمد کل: {format_price(total_income)} تومان
+👥 دعوت‌ها: {total_referrals} عدد
+🕐 زمان: {datetime.now().strftime('%H:%M')}
+👤 پشتیبانی: @Wofid
+        """
+        
+        bot.edit_message_text(stats_text, call.message.chat.id, call.message.message_id)
+    
+    # مدیریت کاربران
+    elif call.data == "admin_users":
+        cursor.execute('SELECT user_id, first_name, balance FROM users ORDER BY register_date DESC LIMIT 15')
+        users = cursor.fetchall()
+        
+        users_text = "👥 **آخرین کاربران:**\n\n"
+        
+        for user in users:
+            user_id, first_name, balance = user
+            users_text += f"""👤 {first_name}
+🆔 {user_id}
+💰 {format_price(balance)} تومان
+━━━━━━━━━━━━━━
+"""
+        
+        bot.edit_message_text(users_text, call.message.chat.id, call.message.message_id)
+    
+    # افزایش موجودی کاربر
+    elif call.data == "admin_add_balance":
+        msg = bot.send_message(call.message.chat.id, 
+                              "➕ **افزایش موجودی کاربر**\n\nلطفاً آیدی کاربر و مبلغ را وارد کنید:\n\nمثال:\n`123456789 50000`")
+        bot.register_next_step_handler(msg, process_admin_add_balance)
+        bot.answer_callback_query(call.id)
+    
+    # سفارشات
+    elif call.data == "admin_orders":
+        cursor.execute('''
+        SELECT o.order_id, u.first_name, o.plan_name, o.price, o.order_date
+        FROM orders o
+        JOIN users u ON o.user_id = u.user_id
+        ORDER BY o.order_date DESC
+        LIMIT 15
+        ''')
+        orders = cursor.fetchall()
+        
+        orders_text = "📦 **آخرین سفارشات:**\n\n"
+        
+        for order in orders:
+            order_id, first_name, plan_name, price, order_date = order
+            orders_text += f"""✅ سفارش #{order_id}
+👤 کاربر: {first_name}
+📌 پلن: {plan_name}
+💰 مبلغ: {format_price(price)} تومان
+📅 تاریخ: {order_date[:16]}
+━━━━━━━━━━━━━━
+"""
+        
+        bot.edit_message_text(orders_text, call.message.chat.id, call.message.message_id)
+    
+    # محصولات
+    elif call.data == "admin_products":
+        cursor.execute("SELECT * FROM products")
+        products = cursor.fetchall()
+        
+        products_text = "🛍️ **محصولات:**\n\n"
+        
+        for product in products:
+            product_id, name, description, price, is_active = product
+            status = "✅ فعال" if is_active == 1 else "❌ غیرفعال"
+            
+            products_text += f"""📌 **{name}**
+🆔 شناسه: {product_id}
+💰 قیمت: {format_price(price)} تومان
+📝 توضیحات:
+{description}
+🔸 وضعیت: {status}
+━━━━━━━━━━━━━━
+"""
+        
+        bot.edit_message_text(products_text, call.message.chat.id, call.message.message_id)
+    
+    # ارسال همگانی
+    elif call.data == "admin_broadcast":
+        msg = bot.send_message(call.message.chat.id, 
+                              "📢 **ارسال پیام همگانی**\n\nلطفاً پیام خود را ارسال کنید:")
+        bot.register_next_step_handler(msg, process_admin_broadcast)
+        bot.answer_callback_query(call.id)
+    
+    bot.answer_callback_query(call.id)
+
+def process_admin_add_balance(message):
+    """افزایش موجودی کاربر توسط ادمین"""
+    try:
+        parts = message.text.split()
+        if len(parts) != 2:
+            bot.reply_to(message, "❌ فرمت نادرست! مثال: 123456789 50000")
+            return
+        
+        target_id = int(parts[0])
+        amount = int(parts[1])
+        
+        # بررسی وجود کاربر
+        cursor.execute("SELECT first_name, balance FROM users WHERE user_id = ?", (target_id,))
+        user_data = cursor.fetchone()
+        
+        if user_data:
+            first_name, old_balance = user_data
+            new_balance = old_balance + amount
+            
+            # افزایش موجودی
+            cursor.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, target_id))
+            
+            bot.reply_to(message, f"""
+✅ **موجودی افزایش یافت!**
+
+👤 کاربر: {first_name}
+🆔 آیدی: {target_id}
+💰 مبلغ: {format_price(amount)} تومان
+💵 موجودی قبلی: {format_price(old_balance)} تومان
+💳 موجودی جدید: {format_price(new_balance)} تومان
+            """)
+            
+            # اطلاع به کاربر
+            try:
+                bot.send_message(target_id, f"""
+💰 **موجودی شما افزایش یافت!**
+
+✅ مبلغ: {format_price(amount)} تومان
+💳 موجودی جدید: {format_price(new_balance)} تومان
+
+📌 توسط: مدیریت سیستم
+🕐 زمان: {datetime.now().strftime('%H:%M')}
+👤 پشتیبانی: @Wofid
+                """)
+            except:
+                pass
+                
+        else:
+            # اگر کاربر وجود نداشت، ایجاد کن
+            try:
+                user_info = bot.get_chat(target_id)
+                username = user_info.username or "ندارد"
+                first_name = user_info.first_name or "کاربر"
+                ref_code = generate_referral_code(target_id)
+                
+                cursor.execute('''
+                INSERT INTO users (user_id, username, first_name, referral_code, balance) 
+                VALUES (?, ?, ?, ?, ?)
+                ''', (target_id, username, first_name, ref_code, amount))
+                
+                bot.reply_to(message, f"""
+✅ **کاربر جدید ایجاد شد!**
+
+👤 کاربر: {first_name}
+🆔 آیدی: {target_id}
+💰 موجودی اولیه: {format_price(amount)} تومان
+🔗 کد دعوت: {ref_code}
+                """)
+                
+            except Exception as e:
+                bot.reply_to(message, f"❌ خطا در ایجاد کاربر: {str(e)}")
+                return
+        
+        conn.commit()
+        
+    except ValueError:
+        bot.reply_to(message, "❌ لطفاً اعداد صحیح وارد کنید!")
+
+def process_admin_broadcast(message):
+    """ارسال پیام همگانی"""
+    broadcast_text = message.text
+    
+    cursor.execute("SELECT user_id FROM users")
+    users = cursor.fetchall()
+    
+    sent = 0
+    failed = 0
+    
+    for user in users:
+        try:
+            bot.send_message(user[0], f"""
+📢 **پیام همگانی از مدیریت NetCore VPN**
+
+{broadcast_text}
+
+📅 {datetime.now().strftime('%Y-%m-%d %H:%M')}
+👤 پشتیبانی: @Wofid
+            """)
+            sent += 1
+        except:
+            failed += 1
+    
+    result = f"""
+✅ **ارسال همگانی تکمیل شد!**
+
+✅ موفق: {sent} کاربر
+❌ ناموفق: {failed} کاربر
+📊 مجموع: {sent + failed} کاربر
+    """
+    
+    bot.reply_to(message, result)
+
+# ==================== اجرای ربات ====================
+print("=" * 50)
+print("🤖 NetCore VPN - بات فروش فیلترشکن")
+print(f"🔑 توکن: {TOKEN[:15]}...")
+print(f"👑 ادمین‌ها: {ADMIN_IDS}")
+print(f"📢 کانال اجباری: @{CHANNEL_USERNAME}")
+print(f"👤 پشتیبانی: @Wofid")
+print(f"🤖 یوزرنیم بات: @{BOT_USERNAME}")
+print(f"💰 جایزه دعوت: {format_price(REFERRAL_BONUS)} تومان")
+print("=" * 50)
+print("🚀 در حال راه‌اندازی...")
+
+try:
+    bot.polling(none_stop=True)
+except Exception as e:
+    print(f"❌ خطا: {e}")
+finally:
+    conn.close()
+{
+  "users": {
+    "5688625820": {
+      "first_name": "𝑐𝑒𝑟𝑡‌",
+      "username": "Wofid",
+      "joined_at": "2026-01-31 16:46:49"
+    }
+  },
+  "codes": {
+    "1": {
+      "user_id": "5688625820",
+      "title": "💾 ذخیره کد جدید",
+      "code": "📋 کدهای من",
+      "language": "سایر",
+      "created_at": "2026-01-31 16:47:16"
+    },
+    "2": {
+      "user_id": "5688625820",
+      "title": "💾 ذخیره کد جدید",
+      "code": "📋 کدهای من",
+      "language": "سایر",
+      "created_at": "2026-01-31 16:47:37"
+    }
+  }
+}
+import telebot
+from telebot import types
+import sqlite3
+import json
+from datetime import datetime
+
+# توکن ربات شما
+TOKEN = "8539648134:AAHjaBG--f8WSg4JPUZNzxYmVX3ckPPAlHA"
+
+bot = telebot.TeleBot(TOKEN)
+
+# ایجاد دیتابیس
+conn = sqlite3.connect('vpn_shop.db', check_same_thread=False)
+cursor = conn.cursor()
+
+# ایجاد جداول
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    balance INTEGER DEFAULT 0,
+    register_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS orders (
+    order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    plan_name TEXT,
+    duration TEXT,
+    price INTEGER,
+    status TEXT DEFAULT 'pending',
+    order_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users (user_id)
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS products (
+    product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    duration TEXT,
+    price INTEGER,
+    description TEXT,
+    is_active INTEGER DEFAULT 1
+)
+''')
+
+# اضافه کردن محصولات پیش فرض
+products = [
+    ("اشتراک ۱ ماهه", "1 ماه", 49000, "✅ حجم نامحدود\n✅ سرعت بالا\n✅ پشتیبانی ۲۴ ساعته"),
+    ("اشتراک ۳ ماهه", "3 ماه", 129000, "✅ حجم نامحدود\n✅ سرعت بالا\n✅ پشتیبانی ۲۴ ساعته\n💎 ۱۰٪ تخفیف"),
+    ("اشتراک ۶ ماهه", "6 ماه", 229000, "✅ حجم نامحدود\n✅ سرعت بالا\n✅ پشتیبانی ۲۴ ساعته\n💎 ۲۰٪ تخفیف"),
+    ("اشتراک ۱ ساله", "1 سال", 399000, "✅ حجم نامحدود\n✅ سرعت بالا\n✅ پشتیبانی ۲۴ ساعته\n💎 ۳۰٪ تخفیف")
+]
+
+for product in products:
+    cursor.execute('''
+    INSERT OR IGNORE INTO products (name, duration, price, description) 
+    VALUES (?, ?, ?, ?)
+    ''', product)
+
+conn.commit()
+
+# ============ دستورات اصلی ============
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    user_id = message.from_user.id
+    username = message.from_user.username
+    first_name = message.from_user.first_name
+    
+    # ثبت کاربر در دیتابیس
+    cursor.execute('''
+    INSERT OR IGNORE INTO users (user_id, username, first_name) 
+    VALUES (?, ?, ?)
+    ''', (user_id, username, first_name))
+    conn.commit()
+    
+    # کیبورد اصلی
+    markup = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
+    
+    btn1 = types.KeyboardButton("🛒 خرید اشتراک")
+    btn2 = types.KeyboardButton("👤 پروفایل")
+    btn3 = types.KeyboardButton("📦 سفارشات من")
+    btn4 = types.KeyboardButton("💳 افزایش موجودی")
+    btn5 = types.KeyboardButton("📞 پشتیبانی")
+    btn6 = types.KeyboardButton("📚 راهنما")
+    
+    markup.add(btn1, btn2, btn3, btn4, btn5, btn6)
+    
+    welcome_text = f"""
+👋 سلام {first_name}!
+
+🤖 به فروشگاه فیلترشکن خوش آمدید!
+
+✨ **ویژگی‌های سرویس ما:**
+✅ حجم نامحدود اینترنت
+✅ سرعت بالا و پایدار
+✅ پشتیبانی ۲۴ ساعته
+✅ امکان استفاده در تمام دستگاه‌ها
+
+📌 برای خرید اشتراک روی دکمه «🛒 خرید اشتراک» کلیک کنید.
+
+💬 سوالی داشتید با پشتیبانی در ارتباط باشید.
+    """
+    
+    bot.send_message(message.chat.id, welcome_text, 
+                    reply_markup=markup, 
+                    parse_mode="Markdown")
+
+@bot.message_handler(commands=['admin'])
+def admin_panel(message):
+    user_id = message.from_user.id
+    
+    # بررسی ادمین (ایدی شما)
+    if user_id != 5688625820:  # آیدی ادمین
+        bot.reply_to(message, "⛔ دسترسی محدود!")
+        return
+    
+    markup = types.InlineKeyboardMarkup()
+    btn1 = types.InlineKeyboardButton("📊 آمار کاربران", callback_data="admin_stats")
+    btn2 = types.InlineKeyboardButton("💰 مدیریت موجودی", callback_data="admin_balance")
+    btn3 = types.InlineKeyboardButton("📦 مدیریت سفارشات", callback_data="admin_orders")
+    btn4 = types.InlineKeyboardButton("🛍️ مدیریت محصولات", callback_data="admin_products")
+    markup.add(btn1, btn2, btn3, btn4)
+    
+    bot.send_message(message.chat.id, "🔧 پنل مدیریت:", reply_markup=markup)
+
+@bot.message_handler(func=lambda message: message.text == "🛒 خرید اشتراک")
+def show_plans(message):
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    
+    cursor.execute("SELECT * FROM products WHERE is_active = 1")
+    products = cursor.fetchall()
+    
+    for product in products:
+        product_id, name, duration, price, description, is_active = product
+        btn_text = f"{name} - {price:,} تومان"
+        markup.add(types.InlineKeyboardButton(btn_text, callback_data=f"buy_{product_id}"))
+    
+    markup.add(types.InlineKeyboardButton("🔙 برگشت", callback_data="back_to_main"))
+    
+    bot.send_message(message.chat.id, """
+🎯 **پلن‌های موجود:**
+
+لطفاً یکی از پلن‌های زیر را انتخاب کنید:
+""", reply_markup=markup, parse_mode="Markdown")
+
+@bot.message_handler(func=lambda message: message.text == "👤 پروفایل")
+def show_profile(message):
+    user_id = message.from_user.id
+    
+    cursor.execute('''
+    SELECT balance, register_date FROM users WHERE user_id = ?
+    ''', (user_id,))
+    result = cursor.fetchone()
+    
+    if result:
+        balance, register_date = result
+        
+        cursor.execute('''
+        SELECT COUNT(*) FROM orders WHERE user_id = ? AND status = 'completed'
+        ''', (user_id,))
+        orders_count = cursor.fetchone()[0]
+        
+        profile_text = f"""
+👤 **پروفایل کاربری**
+
+🆔 آیدی: `{user_id}`
+👤 نام: {message.from_user.first_name}
+📛 یوزرنیم: @{message.from_user.username if message.from_user.username else 'ندارد'}
+
+💰 **موجودی:** {balance:,} تومان
+📦 **تعداد سفارشات:** {orders_count} عدد
+📅 **تاریخ عضویت:** {register_date[:10]}
+
+💳 برای افزایش موجودی روی دکمه «💳 افزایش موجودی» کلیک کنید.
+        """
+        
+        bot.reply_to(message, profile_text, parse_mode="Markdown")
+
+@bot.message_handler(func=lambda message: message.text == "📦 سفارشات من")
+def show_my_orders(message):
+    user_id = message.from_user.id
+    
+    cursor.execute('''
+    SELECT order_id, plan_name, duration, price, status, order_date 
+    FROM orders 
+    WHERE user_id = ? 
+    ORDER BY order_date DESC
+    LIMIT 5
+    ''', (user_id,))
+    
+    orders = cursor.fetchall()
+    
+    if not orders:
+        bot.reply_to(message, "📭 شما هنوز سفارشی ثبت نکرده‌اید.")
+        return
+    
+    orders_text = "📦 **سفارشات شما:**\n\n"
+    
+    for order in orders:
+        order_id, plan_name, duration, price, status, order_date = order
+        
+        status_icon = "✅" if status == "completed" else "⏳" if status == "pending" else "❌"
+        
+        orders_text += f"""
+{status_icon} **سفارش #{order_id}**
+📌 پلن: {plan_name}
+⏰ مدت: {duration}
+💰 مبلغ: {price:,} تومان
+📅 تاریخ: {order_date[:10]}
+🔸 وضعیت: {status}
+━━━━━━━━━━━━━━
+"""
+    
+    bot.reply_to(message, orders_text, parse_mode="Markdown")
+
+@bot.message_handler(func=lambda message: message.text == "💳 افزایش موجودی")
+def add_balance(message):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    
+    amounts = [
+        ("۵۰,۰۰۰ تومان", "charge_50000"),
+        ("۱۰۰,۰۰۰ تومان", "charge_100000"),
+        ("۲۰۰,۰۰۰ تومان", "charge_200000"),
+        ("۵۰۰,۰۰۰ تومان", "charge_500000"),
+        ("۱,۰۰۰,۰۰۰ تومان", "charge_1000000"),
+    ]
+    
+    for text, callback in amounts:
+        markup.add(types.InlineKeyboardButton(text, callback_data=callback))
+    
+    markup.add(types.InlineKeyboardButton("🔙 برگشت", callback_data="back_to_main"))
+    
+    bot.send_message(message.chat.id, """
+💳 **افزایش موجودی**
+
+لطفاً مبلغ مورد نظر را انتخاب کنید:
+
+⚠️ **توجه:** پس از واریز، رسید پرداخت را برای پشتیبانی ارسال کنید.
+""", reply_markup=markup)
+
+@bot.message_handler(func=lambda message: message.text == "📞 پشتیبانی")
+def support(message):
+    support_text = """
+📞 **پشتیبانی**
+
+👤 ادمین: @AradRayane
+📱 تلگرام: [@dargahnetbot](https://t.me/dargahnetbot)
+
+🕐 **ساعات پاسخگویی:** ۲۴ ساعته
+
+💬 برای ارتباط با پشتیبانی پیام دهید.
+    """
+    bot.reply_to(message, support_text, parse_mode="Markdown")
+
+@bot.message_handler(func=lambda message: message.text == "📚 راهنما")
+def help_guide(message):
+    help_text = """
+📚 **راهنمای استفاده**
+
+🔹 **مراحل خرید:**
+1. روی «🛒 خرید اشتراک» کلیک کنید
+2. پلن مورد نظر را انتخاب کنید
+3. موجودی خود را افزایش دهید
+4. سفارش خود را تکمیل کنید
+
+🔹 **نحوه فعال‌سازی:**
+پس از خرید، کانفیگ در کمتر از ۵ دقیقه برای شما ارسال می‌شود.
+
+🔹 **روش‌های پرداخت:**
+• کارت به کارت
+• رمزارز
+• کیف پول الکترونیکی
+
+🔹 **پشتیبانی:**
+در صورت بروز هرگونه مشکل با پشتیبانی در ارتباط باشید.
+
+🆔 آیدی پشتیبانی: @AradRayane
+    """
+    bot.reply_to(message, help_text, parse_mode="Markdown")
+
+# ============ مدیریت Callback ============
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback(call):
+    user_id = call.from_user.id
+    
+    if call.data.startswith("buy_"):
+        product_id = int(call.data.split("_")[1])
+        
+        cursor.execute("SELECT * FROM products WHERE product_id = ?", (product_id,))
+        product = cursor.fetchone()
+        
+        if product:
+            product_id, name, duration, price, description, is_active = product
+            
+            # بررسی موجودی کاربر
+            cursor.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+            balance = cursor.fetchone()[0]
+            
+            if balance >= price:
+                # کسر از موجودی
+                new_balance = balance - price
+                cursor.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, user_id))
+                
+                # ثبت سفارش
+                cursor.execute('''
+                INSERT INTO orders (user_id, plan_name, duration, price, status)
+                VALUES (?, ?, ?, ?, ?)
+                ''', (user_id, name, duration, price, 'completed'))
+                order_id = cursor.lastrowid
+                conn.commit()
+                
+                # ارسال کانفیگ (در واقعیت باید از API بگیرید)
+                config_text = f"""
+🎉 **سفارش شما تکمیل شد!**
+
+📦 **جزئیات سفارش:**
+🆔 شماره سفارش: `{order_id}`
+📌 پلن: {name}
+⏰ مدت: {duration}
+💰 مبلغ: {price:,} تومان
+📅 تاریخ: {datetime.now().strftime('%Y-%m-%d %H:%M')}
+
+🔧 **کانفیگ VPN:**
+(اینجا کانفیگ واقعی قرار می‌گیرد)
+
+⚠️ **توجه:** این کانفیگ فقط برای شماست.
+                """
+                
+                bot.send_message(call.message.chat.id, config_text, parse_mode="Markdown")
+                bot.answer_callback_query(call.id, "✅ خرید با موفقیت انجام شد!")
+                
+            else:
+                markup = types.InlineKeyboardMarkup()
+                markup.add(types.InlineKeyboardButton("💳 افزایش موجودی", callback_data="add_balance"))
+                markup.add(types.InlineKeyboardButton("🔙 برگشت", callback_data="back_to_main"))
+                
+                bot.send_message(call.message.chat.id, f"""
+⚠️ **موجودی ناکافی!**
+
+💰 مبلغ پلن: {price:,} تومان
+💵 موجودی شما: {balance:,} تومان
+🔻 کمبود: {price - balance:,} تومان
+
+لطفاً ابتدا موجودی خود را افزایش دهید.
+""", reply_markup=markup, parse_mode="Markdown")
+                bot.answer_callback_query(call.id, "❌ موجودی ناکافی!")
+    
+    elif call.data.startswith("charge_"):
+        amount = int(call.data.split("_")[1])
+        
+        payment_text = f"""
+💰 **افزایش موجودی به مبلغ:** {amount:,} تومان
+
+💳 **شماره کارت:**
+`۶۰۳۷ ۹۹۹۱ ۲۳۴۵ ۶۷۸۹`
+(بانک ملت - به نام علی رضایی)
+
+📌 **توجه:** 
+1. مبلغ {amount:,} تومان را واریز کنید
+2. رسید پرداخت را برای @AradRayane ارسال کنید
+3. پس از تأیید، موجودی شما افزایش می‌یابد
+
+⚠️ در توضیح انتقال **آیدی شما: {user_id}** را حتما بنویسید.
+        """
+        
+        bot.send_message(call.message.chat.id, payment_text, parse_mode="Markdown")
+        bot.answer_callback_query(call.id, "💳 اطلاعات پرداخت ارسال شد")
+    
+    elif call.data == "back_to_main":
+        send_welcome(call.message)
+        bot.answer_callback_query(call.id)
+    
+    elif call.data == "add_balance":
+        add_balance(call.message)
+        bot.answer_callback_query(call.id)
+
+# ============ اجرای ربات ============
+print("🤖 ربات فروش VPN در حال راه‌اندازی...")
+print(f"🔑 توکن: {TOKEN}")
+print("✅ آماده دریافت پیام...")
+print("-" * 40)
+
+try:
+    bot.infinity_polling()
+except Exception as e:
+    print(f"❌ خطا: {e}")
+finally:
+    conn.close()
